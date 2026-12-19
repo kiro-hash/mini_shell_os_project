@@ -19,6 +19,9 @@ typedef struct {
 	int    capacity;   /* slots allocated in args (always room for the NULL) */
 	int    argc;       /* number of arguments, args[0] is the program name   */
 	char **args;       /* NULL-terminated: ready for execvp(args[0], args)   */
+	//- args points to an array of pointers.
+	//- Each pointer points to a string.
+	//- Each string is one command argument
 } SimpleCommand;
 
 /* A whole input line: simple commands joined by '|' plus redirections. */

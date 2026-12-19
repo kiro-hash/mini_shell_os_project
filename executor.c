@@ -1,22 +1,3 @@
-/*
- * Operating Systems - Final Project: Mini Shell
- * executor.c: runs the command table.
- *
- * >>> THIS IS THE ONLY FILE YOU NEED TO EDIT. <<<
- *
- * Look for "TODO". Work in this order:
- *   1. command_execute()        Part 2: fork/exec, redirection, pipes, &
- *   2. handle_builtin()         Part 3: exit, cd
- *   3. setup_signals()          Part 3: ignore Ctrl-C, log children
- *   4. add_arg_with_wildcards() Bonus:  * and ?
- *
- * Helpers you can call (already written, see command.c):
- *   int  open_input_file(name)           -> fd or -1
- *   int  open_output_file(name, append)  -> fd or -1
- *   void exec_simple_command(sc)         -> run program in child, never returns
- *   void log_child_exit(pid, status)     -> append a line to shell.log
- */
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,161 +5,305 @@
 #include <signal.h>
 #include <errno.h>
 #include <sys/wait.h>
+#include <glob.h>
 
 #include "command.h"
 
 void log_init(void);
-int  yyparse(void);
-
-/* ================================================================== */
-/* PART 2 - Execute the command table                                  */
-/* ================================================================== */
+int yyparse(void);
 
 void command_execute(Command *c)
 {
-	/* Empty line: nothing to do. */
-	if (c->count == 0) {
-		prompt();
-		return;
-	}
+    if (c->count == 0) {
+        prompt();
+        return;
+    }
 
-	/* Shows what the parser built. Remove this line once execution works. */
-	command_print(c);
+    fflush(NULL);
+    command_print(c);
 
-	/* exit and cd run inside the shell itself (Part 3). */
-	if (handle_builtin(c)) {
-		command_clear(c);
-		prompt();
-		return;
-	}
+    if (handle_builtin(c)) {
+        command_clear(c);
+        prompt();
+        return;
+    }
 
-	/*
-	 * TODO (Part 2): run c->cmds[0] .. c->cmds[c->count - 1].
-	 *
-	 * Step A - one command, no redirection:
-	 *   fflush(stdout);
-	 *   pid = fork();
-	 *   in the child:  exec_simple_command(c->cmds[0]);
-	 *   in the parent: if (!c->background) and waitpid(pid, &status, 0) == pid,
-	 *                  call log_child_exit(pid, status) (Part 3 log)
-	 *   Test:  ls -al      ls -al /etc &
-	 *
-	 * Step B - redirection (c->in_file, c->out_file, c->err_file, c->append):
-	 *   1. Save the shell's own fds:  saved_in = dup(0), saved_out = dup(1), saved_err = dup(2)
-	 *   2. Open the file with open_input_file() / open_output_file()
-	 *   3. dup2(file_fd, 0 or 1 or 2); close(file_fd);
-	 *   4. fork + exec as in Step A (the child inherits fds 0/1/2)
-	 *   5. Restore: dup2(saved_in, 0) ... then close the saved fds
-	 *   Test:  ls -al > out    ls -al >> out    cat < out > out2    ls /tt >>& out2
-	 *
-	 * Step C - pipes (c->count > 1). For each command i:
-	 *   - stdin  = in_file (first cmd only) or the read end of the previous pipe
-	 *   - stdout = out_file (last cmd only) or the write end of a new pipe()
-	 *   - fork; the child calls exec_simple_command(c->cmds[i])
-	 *   - the parent closes the pipe ends it no longer needs
-	 *   Wait only for the LAST command's pid.
-	 *   Test:  ls -al | grep command | grep command.o > out
-	 *
-	 * Warning: if any copy of a pipe's write end stays open (also in the
-	 * shell!), the reader never sees end-of-file and the shell hangs.
-	 */
+    if (c->count == 1) {
+        int saved_in = dup(STDIN_FILENO);
+        int saved_out = dup(STDOUT_FILENO);
+        int saved_err = dup(STDERR_FILENO);
 
-	command_clear(c);
-	prompt();
+        if (saved_in < 0 || saved_out < 0 || saved_err < 0) {
+            perror("dup");
+            if (saved_in >= 0) close(saved_in);
+            if (saved_out >= 0) close(saved_out);
+            if (saved_err >= 0) close(saved_err);
+            command_clear(c);
+            prompt();
+            return;
+        }
+
+        int redirect_error = 0;
+
+        if (c->in_file) {
+            int fd = open_input_file(c->in_file);
+            if (fd < 0) {
+                redirect_error = 1;
+            } else {
+                if (dup2(fd, STDIN_FILENO) < 0) {
+                    perror("dup2");
+                    redirect_error = 1;
+                }
+                close(fd);
+            }
+        }
+
+        if (!redirect_error && c->out_file) {
+            int fd = open_output_file(c->out_file, c->append);
+            if (fd < 0) {
+                redirect_error = 1;
+            } else {
+                if (dup2(fd, STDOUT_FILENO) < 0) {
+                    perror("dup2");
+                    redirect_error = 1;
+                }
+                close(fd);
+            }
+        }
+
+        if (!redirect_error && c->err_file) {
+            if (dup2(STDOUT_FILENO, STDERR_FILENO) < 0) {
+                perror("dup2");
+                redirect_error = 1;
+            }
+        }
+
+        if (!redirect_error) {
+            fflush(NULL);
+            pid_t pid = fork();
+
+            if (pid < 0) {
+                perror("fork");
+            } else if (pid == 0) {
+                close(saved_in);
+                close(saved_out);
+                close(saved_err);
+                exec_simple_command(c->cmds[0]);
+                _exit(127);
+            } else if (!c->background) {
+                int status;
+                if (waitpid(pid, &status, 0) == pid) {
+                    log_child_exit(pid, status);
+                }
+            }
+        }
+
+        fflush(NULL);
+        if (dup2(saved_in, STDIN_FILENO) < 0) perror("dup2");
+        if (dup2(saved_out, STDOUT_FILENO) < 0) perror("dup2");
+        if (dup2(saved_err, STDERR_FILENO) < 0) perror("dup2");
+
+        close(saved_in);
+        close(saved_out);
+        close(saved_err);
+    } else {
+        int previous_fd = -1;
+        pid_t last_pid = -1;
+
+        for (int i = 0; i < c->count; i++) {
+            int pipe_fd[2] = {-1, -1};
+
+            if (i < c->count - 1 && pipe(pipe_fd) < 0) {
+                perror("pipe");
+                break;
+            }
+
+            fflush(NULL);
+            pid_t pid = fork();
+
+            if (pid < 0) {
+                perror("fork");
+                if (previous_fd >= 0) close(previous_fd);
+                if (pipe_fd[0] >= 0) close(pipe_fd[0]);
+                if (pipe_fd[1] >= 0) close(pipe_fd[1]);
+                previous_fd = -1;
+                break;
+            }
+
+            if (pid == 0) {
+                if (previous_fd >= 0 && dup2(previous_fd, STDIN_FILENO) < 0) {
+                    perror("dup2");
+                    _exit(1);
+                }
+
+                if (pipe_fd[1] >= 0 && dup2(pipe_fd[1], STDOUT_FILENO) < 0) {
+                    perror("dup2");
+                    _exit(1);
+                }
+
+                if (previous_fd >= 0) close(previous_fd);
+                if (pipe_fd[0] >= 0) close(pipe_fd[0]);
+                if (pipe_fd[1] >= 0) close(pipe_fd[1]);
+
+                if (i == 0 && c->in_file) {
+                    int fd = open_input_file(c->in_file);
+                    if (fd < 0) _exit(1);
+                    if (dup2(fd, STDIN_FILENO) < 0) {
+                        perror("dup2");
+                        close(fd);
+                        _exit(1);
+                    }
+                    close(fd);
+                }
+
+                if (i == c->count - 1 && c->out_file) {
+                    int fd = open_output_file(c->out_file, c->append);
+                    if (fd < 0) _exit(1);
+                    if (dup2(fd, STDOUT_FILENO) < 0) {
+                        perror("dup2");
+                        close(fd);
+                        _exit(1);
+                    }
+                    close(fd);
+                }
+
+                if (i == c->count - 1 && c->err_file) {
+                    if (dup2(STDOUT_FILENO, STDERR_FILENO) < 0) {
+                        perror("dup2");
+                        _exit(1);
+                    }
+                }
+
+                exec_simple_command(c->cmds[i]);
+                _exit(127);
+            }
+
+            last_pid = pid;
+
+            if (previous_fd >= 0) close(previous_fd);
+            if (pipe_fd[1] >= 0) close(pipe_fd[1]);
+
+            previous_fd = pipe_fd[0];
+        }
+
+        if (previous_fd >= 0) close(previous_fd);
+
+        if (!c->background && last_pid > 0) {
+            int status;
+            if (waitpid(last_pid, &status, 0) == last_pid) {
+                log_child_exit(last_pid, status);
+            }
+        }
+
+    }
+
+    command_clear(c);
+    prompt();
 }
 
-/* ================================================================== */
-/* PART 3 - Built-in commands                                          */
-/* ================================================================== */
-
-/* Return 1 if the command was a built-in (and was handled), else 0. */
 int handle_builtin(Command *c)
 {
-	char **args = c->cmds[0]->args;
-	(void)args;
+    if (c->count != 1 || c->cmds[0]->argc == 0) {
+        return 0;
+    }
 
-	/*
-	 * TODO (Part 3): exit
-	 *   if args[0] is "exit": print "Good bye!!" and exit(0).
-	 *
-	 * TODO (Part 3): cd [dir]
-	 *   if args[0] is "cd":
-	 *     dir = args[1], or getenv("HOME") when args[1] is NULL
-	 *     if chdir(dir) fails, perror("cd")
-	 *     return 1
-	 *
-	 * Why here and not in a child? A child's exit()/chdir() only affects
-	 * the child, not the shell.
-	 */
+    char **args = c->cmds[0]->args;
 
-	return 0;
+    if (strcmp(args[0], "exit") == 0) {
+        printf("Good bye!!\n");
+        fflush(stdout);
+        exit(0);
+    }
+
+    if (strcmp(args[0], "cd") == 0) {
+        char *dir = args[1];
+
+        if (dir == NULL) {
+            dir = getenv("HOME");
+        }
+
+        if (dir == NULL || chdir(dir) < 0) {
+            perror("cd");
+        }
+
+        return 1;
+    }
+
+    return 0;
 }
-
-/* ================================================================== */
-/* PART 3 - Signals                                                    */
-/* ================================================================== */
 
 static void sigchld_handler(int sig)
 {
-	(void)sig;
-	int saved_errno = errno;
+    (void)sig;
 
-	/*
-	 * TODO (Part 3): reap every finished child and log it.
-	 *   loop: pid = waitpid(-1, &status, WNOHANG)
-	 *         while pid > 0: log_child_exit(pid, status)
-	 *
-	 * Note: a child is collected only once. Either this handler gets it
-	 * (and logs it), or the waitpid() in command_execute() gets it (and
-	 * that code must log it). If the handler wins, the waitpid() fails
-	 * with ECHILD, which just means "already finished".
-	 */
+    int saved_errno = errno;
+    int status;
+    pid_t pid;
 
-	errno = saved_errno;
+    while ((pid = waitpid(-1, &status, WNOHANG)) > 0) {
+        log_child_exit(pid, status);
+    }
+
+    errno = saved_errno;
 }
 
 void setup_signals(void)
 {
-	(void)sigchld_handler;
+    signal(SIGINT, SIG_IGN);
 
-	/*
-	 * TODO (Part 3): ignore Ctrl-C in the shell.
-	 *   signal(SIGINT, SIG_IGN);
-	 *   (exec_simple_command() already restores it for programs.)
-	 *
-	 * TODO (Part 3): install sigchld_handler for SIGCHLD with sigaction(),
-	 *   using sa_flags = SA_RESTART so reading input is not interrupted.
-	 */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sigchld_handler;
+    sa.sa_flags = SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+
+    if (sigaction(SIGCHLD, &sa, NULL) < 0) {
+        perror("sigaction");
+    }
 }
 
-/* ================================================================== */
-/* BONUS - Wildcards                                                   */
-/* ================================================================== */
-
-/* Called by the parser for every argument after the command name. */
 void add_arg_with_wildcards(SimpleCommand *sc, char *arg)
 {
-	/*
-	 * TODO (Bonus): if arg contains '*' or '?':
-	 *   - list the directory with opendir()/readdir()/closedir()
-	 *   - match names with fnmatch() (or regcomp()/regexec())
-	 *   - skip names starting with '.' unless the pattern does
-	 *   - sort the matches, add each with simple_command_add_arg(sc, strdup(name))
-	 *   - free(arg) if anything matched; otherwise add arg unchanged
-	 *   Test:  echo *    echo *.c    echo /etc/p*
-	 */
+    if (strchr(arg, '*') == NULL && strchr(arg, '?') == NULL) {
+        simple_command_add_arg(sc, arg);
+        return;
+    }
 
-	simple_command_add_arg(sc, arg);
+    glob_t matches;
+    memset(&matches, 0, sizeof(matches));
+
+    int result = glob(arg, 0, NULL, &matches);
+
+    if (result == GLOB_NOMATCH) {
+        simple_command_add_arg(sc, arg);
+        globfree(&matches);
+        return;
+    }
+
+    if (result != 0) {
+        simple_command_add_arg(sc, arg);
+        globfree(&matches);
+        return;
+    }
+
+    free(arg);
+
+    for (size_t i = 0; i < matches.gl_pathc; i++) {
+        char *match = strdup(matches.gl_pathv[i]);
+        if (match != NULL) {
+            simple_command_add_arg(sc, match);
+        }
+    }
+
+    globfree(&matches);
 }
-
-/* ================================================================== */
 
 int main(void)
 {
-	log_init();
-	setup_signals();
-	prompt();
-	yyparse();
-	printf("\nGood bye!!\n");   /* reached on Ctrl-D (end of input) */
-	return 0;
+    log_init();
+    setup_signals();
+    prompt();
+    yyparse();
+    printf("\nGood bye!!\n");
+    return 0;
 }

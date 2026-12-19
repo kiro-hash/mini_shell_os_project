@@ -117,7 +117,7 @@ void prompt(void)
 {
 	if (isatty(0)) {
 		printf("myshell> ");
-		fflush(stdout);
+		fflush(stdout); // writes any thing in the buffer
 	}
 }
 
